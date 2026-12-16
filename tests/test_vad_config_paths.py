@@ -33,6 +33,7 @@ class VADConfigPathTests(unittest.TestCase):
                 "    mean=[123.675, 116.28, 103.53],\n"
                 "    std=[58.395, 57.12, 57.375], to_rgb=True)\n"
                 "data_root = 'data/nuscenes/'\n"
+                "total_epochs = 12\n"
             )
             expected = [
                 str((source.parent / "../datasets/custom_nus-3d.py").resolve()),
@@ -55,6 +56,11 @@ class VADConfigPathTests(unittest.TestCase):
                             "to_rgb": False,
                         },
                     )
+                    if hasattr(module, "set_total_epochs"):
+                        result = module.set_total_epochs(result, source, 3)
+                        namespace = {}
+                        exec(result, namespace)
+                        self.assertEqual(namespace["total_epochs"], 3)
 
 
 if __name__ == "__main__":

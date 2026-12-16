@@ -17,6 +17,7 @@ vad_root="$EXPERIMENT_ROOT/upstream/vad"
 vad_python="$EXPERIMENT_ROOT/environments/vad/bin/python"
 config="${VAD_CONFIG:?Set VAD_CONFIG to the generated condition config}"
 pretrained="${VAD_CHECKPOINT:?Set VAD_CHECKPOINT to released VAD Tiny stage-2 .pth}"
+train_entrypoint="$SLURM_SUBMIT_DIR/scripts/hpc/vad_train_entrypoint.py"
 work_dir="$EXPERIMENT_ROOT/outputs/vad/$condition/$run_id/train"
 run_root=$(dirname "$work_dir")
 runtime="$run_root/runtime"
@@ -25,9 +26,10 @@ runtime="$run_root/runtime"
   exit 1
 }
 mkdir -p "$work_dir"
-[[ -x "$vad_python" && -f "$config" && -f "$pretrained" ]]
+[[ -x "$vad_python" && -f "$config" && -f "$pretrained" && -f "$train_entrypoint" ]]
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONNOUSERSITE=1
+export PYTHONWARNINGS="${PYTHONWARNINGS:-ignore::RuntimeWarning:shapely.set_operations}"
 repo=$PWD
 bash "$repo/scripts/prepare_vad_runtime.sh" \
   "$runtime" "$vad_root" "$EXPERIMENT_ROOT/vad_data"
@@ -48,7 +50,8 @@ nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv \
 (
   cd "$runtime"
   env -u PYTHONHOME PYTHONPATH="$runtime:$vad_root" "$vad_python" \
-    "$vad_root/tools/train.py" "$config" --work-dir "$work_dir" \
+    "$train_entrypoint" "$vad_root/tools/train.py" "$config" \
+    --work-dir "$work_dir" \
     --no-validate \
     --cfg-options "load_from=$pretrained"
 )

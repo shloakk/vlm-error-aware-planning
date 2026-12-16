@@ -7,8 +7,8 @@ they are not tracked by the repository.
 Define the following private variables for your cluster:
 
 ```bash
-export REPOSITORY_URL=https://github.com/<owner>/senna-error-aware-planning.git
-export PROJECT_ROOT=/path/to/workspace/senna-error-aware-planning
+export REPOSITORY_URL=https://github.com/<owner>/vlm-error-aware-planning.git
+export PROJECT_ROOT=/path/to/workspace/vlm-error-aware-planning
 export EXPERIMENT_ROOT=/path/to/writable/senna-experiments
 GPU_SBATCH=(--partition=<gpu-partition> --account=<account> --qos=<qos>)
 CPU_SBATCH=(--partition=<cpu-partition> --account=<account> --qos=<qos>)
@@ -76,9 +76,19 @@ LIMIT=16 SPLIT=val sbatch "${GPU_SBATCH[@]}" --parsable --chdir="$PWD" \
 Require `COMPLETED`, exit code `0:0`, `SENNA_IMPORTS_OK`, and 16 prediction
 records before starting the full cache.
 
-## 4. Cache validation predictions and audit errors
+## 4. Cache training and validation predictions; fit errors on train only
 
 ```bash
+SPLIT=train sbatch "${GPU_SBATCH[@]}" --parsable --chdir="$PWD" \
+  --output="$EXPERIMENT_ROOT/logs/senna-train-%j.out" \
+  --error="$EXPERIMENT_ROOT/logs/senna-train-%j.err" \
+  scripts/hpc/senna_inference.sbatch
+
+SPLIT=train sbatch "${CPU_SBATCH[@]}" --parsable --chdir="$PWD" \
+  --output="$EXPERIMENT_ROOT/logs/senna-train-audit-%j.out" \
+  --error="$EXPERIMENT_ROOT/logs/senna-train-audit-%j.err" \
+  scripts/hpc/error_audit.sbatch
+
 SPLIT=val sbatch "${GPU_SBATCH[@]}" --parsable --chdir="$PWD" \
   --output="$EXPERIMENT_ROOT/logs/senna-val-%j.out" \
   --error="$EXPERIMENT_ROOT/logs/senna-val-%j.err" \
@@ -93,11 +103,15 @@ SPLIT=val sbatch "${CPU_SBATCH[@]}" --parsable --chdir="$PWD" \
 Primary outputs:
 
 ```text
+outputs/senna/train.jsonl
+outputs/audit/train/metrics.json
 outputs/senna/val.jsonl
 outputs/audit/val/metrics.json
-outputs/audit/val/speed_confusion.csv
-outputs/audit/val/path_confusion.csv
 ```
+
+Use `outputs/audit/train/metrics.json` to set the C2 corruption rate and C3
+joint confusion table. The validation audit is descriptive only; fitting C2 or
+C3 from it would leak evaluation labels into training.
 
 ## 5. Validate the VAD runtime and evaluate C0
 
@@ -138,8 +152,9 @@ SENNA_PY="$EXPERIMENT_ROOT/environments/senna/bin/python"
 VAD_DATA="$EXPERIMENT_ROOT/vad_data"
 TRAIN_MANIFEST="$EXPERIMENT_ROOT/caches/manifests/train.json"
 TRAIN_CACHE="$EXPERIMENT_ROOT/caches/manifests/train_gt.jsonl"
-AUDIT="$EXPERIMENT_ROOT/outputs/audit/val/metrics.json"
+TRAIN_AUDIT="$EXPERIMENT_ROOT/outputs/audit/train/metrics.json"
 VAD_ROOT="$EXPERIMENT_ROOT/upstream/vad"
+ALIGNED_TRAIN="$VAD_DATA/vad_nuscenes_infos_temporal_train_aligned.pkl"
 
 "$SENNA_PY" -m src.senna_cache.build_manifest \
   --annotation "$VAD_DATA/vad_nuscenes_infos_temporal_train.pkl" \
@@ -147,13 +162,26 @@ VAD_ROOT="$EXPERIMENT_ROOT/upstream/vad"
 "$SENNA_PY" -m src.senna_cache.manifest_to_cache \
   --manifest "$TRAIN_MANIFEST" --output "$TRAIN_CACHE"
 
+# Run this with the legacy VAD interpreter (NumPy 1.19.5). It filters the
+# released 28,130-row annotation to the 23,930 tokens in TRAIN_CACHE and writes
+# a protocol-4 pickle that the training environment can reopen.
+"$EXPERIMENT_ROOT/environments/vad/bin/python" \
+  scripts/align_vad_annotation.py \
+  --annotation "$VAD_DATA/vad_nuscenes_infos_temporal_train.pkl" \
+  --cache "$TRAIN_CACHE" --output "$ALIGNED_TRAIN"
+
 for CONDITION in c1 c2 c3; do
   "$SENNA_PY" scripts/prepare_condition.py \
     --vad-root "$VAD_ROOT" --condition "$CONDITION" \
-    --cache "$TRAIN_CACHE" --audit "$AUDIT" --data-root "$VAD_DATA" \
+    --cache "$TRAIN_CACHE" --audit "$TRAIN_AUDIT" --data-root "$VAD_DATA" \
+    --train-annotation "$ALIGNED_TRAIN" --epochs 3 \
     --output "$EXPERIMENT_ROOT/caches/vad_configs/$CONDITION.py"
 done
 ```
+
+Verify that each generated config resolves `total_epochs = 3`, uses only a
+`TextLoggerHook`, and points its training dataset at `ALIGNED_TRAIN` before
+submitting any GPU job.
 
 ## 7. Train C1-C3 independently
 
@@ -183,8 +211,12 @@ REAL_CONFIG="$EXPERIMENT_ROOT/caches/vad_configs/real.py"
 "$SENNA_PY" scripts/prepare_condition.py \
   --vad-root "$VAD_ROOT" --condition real \
   --cache "$EXPERIMENT_ROOT/outputs/senna/val.jsonl" \
-  --audit "$AUDIT" --data-root "$VAD_DATA" --output "$REAL_CONFIG"
+  --audit "$TRAIN_AUDIT" --data-root "$VAD_DATA" --output "$REAL_CONFIG"
 ```
+
+The `real` selector reads the validation prediction cache; it does not use the
+audit values. Supplying the training audit keeps every generated config free of
+validation-fitted parameters.
 
 Evaluate each trained C1-C3 checkpoint with `VAD_CONFIG=$REAL_CONFIG` and
 `scripts/hpc/vad_eval.sbatch`. Then aggregate:

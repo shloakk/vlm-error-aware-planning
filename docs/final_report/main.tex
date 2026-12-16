@@ -1,0 +1,397 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{figures/}}
+\urlstyle{same}
+
+\newcommand{\cmark}{\textcolor{blue!70!black}{C3 better}}
+\newcommand{\xmark}{\textcolor{red!75!black}{C2 better}}
+
+\title{Error-Aware Meta-Action Conditioning for\\Senna-Style Autonomous Planning}
+
+\author{
+\IEEEauthorblockN{Parth Panchal}
+\IEEEauthorblockA{M.S. Artificial Intelligence, Fall 2026\\
+San Jos\'e State University\\
+\href{mailto:parth.panchal@sjsu.edu}{parth.panchal@sjsu.edu}}
+\and
+\IEEEauthorblockN{Nikhil Koganti}
+\IEEEauthorblockA{M.S. Artificial Intelligence, Fall 2026\\
+San Jos\'e State University\\
+\href{mailto:nikhil.koganti@sjsu.edu}{nikhil.koganti@sjsu.edu}}
+\and
+\IEEEauthorblockN{Shloak Aggarwal}
+\IEEEauthorblockA{M.S. Artificial Intelligence, Fall 2026\\
+San Jos\'e State University\\
+\href{mailto:shloak.aggarwal@sjsu.edu}{shloak.aggarwal@sjsu.edu}}
+}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+\small
+\href{https://github.com/shloakk/vlm-error-aware-planning}{Project Repository}
+\quad $\vert$ \quad
+\href{https://youtu.be/3qT4aYM4654}{Project Video}
+\end{center}
+\vspace{-0.7em}
+
+\begin{abstract}
+Vision-language-guided autonomous planners divide driving into a high-level
+decision and a low-level trajectory. This interface is useful, but it introduces
+a distribution mismatch when the planner is trained with ground-truth actions
+and deployed with imperfect vision-language model (VLM) predictions. We study
+whether a planner becomes more robust when its training-time corruptions match
+the structured mistakes made by Senna-VLM. Because the full Senna-E2E planner
+is not publicly released, we use released VAD-Tiny as a controlled testbed and
+train a 296,224-parameter residual adapter while freezing the planner. We
+compare no conditioning (C0), clean action conditioning (C1), uniform action
+corruption at Senna's measured training error rate (C2), and corruption sampled
+from Senna's training-split joint confusion table (C3). All trained models are
+evaluated with the same 6,019 cached Senna validation predictions, yielding
+5,119 planning-valid samples. C3 does not significantly outperform C2 overall:
+the paired scene-bootstrap difference in mean open-loop L2 is $-0.00022$ m with
+a 95\% confidence interval of $[-0.00234, 0.00186]$. However, C3 significantly
+improves the dominant speed-only error group and significantly regresses under
+rare compound speed-and-path errors. Realistic corruption therefore creates
+targeted rather than universal robustness. The result motivates error-type-aware
+training and evaluation instead of reporting only an aggregate action error
+rate.
+\end{abstract}
+
+\begin{IEEEkeywords}
+autonomous driving, vision-language models, trajectory planning, robustness,
+distribution shift, nuScenes
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Modern vision-language-guided driving systems often ask one model to interpret
+the scene and another to generate a precise trajectory. Senna follows this
+pattern: Senna-VLM predicts a discrete speed and path decision, while a
+specialized end-to-end planner converts that decision and the perceived scene
+into motion~\cite{jiang2024senna}. The split is attractive because a VLM can
+perform semantic reasoning while a numerical planner handles metric geometry.
+
+The same split creates an exposure problem. Senna trains its downstream planner
+with ground-truth planning decisions but uses Senna-VLM predictions at
+inference~\cite{jiang2024senna}. Even if the upstream error rate is moderate,
+the mistakes are structured: confusing \textsc{keep} with \textsc{stop} is
+different from jointly confusing speed and turning direction. A planner trained
+only on clean actions may respond unpredictably to these deployment inputs.
+
+We ask a focused question: \emph{at the same action-error rate, does matching
+the empirical Senna confusion distribution improve planning more than uniform
+random corruption?} This is not a claim that VAD-Tiny is a replacement for
+Senna-E2E or that open-loop results establish real-world safety. VAD-Tiny is the
+released, reproducible testbed used to isolate the handoff between a VLM action
+and a downstream planner.
+
+Our contributions are:
+\begin{itemize}
+    \item a controlled C0--C3 protocol that separates the value of action
+    conditioning from the distribution used to corrupt its training inputs;
+    \item a lightweight, zero-initialized residual adapter that preserves the
+    released VAD-Tiny output before optimization and trains without modifying
+    the base planner;
+    \item a leakage-free evaluation using training-split Senna statistics,
+    identical real Senna validation actions, and paired scene-level uncertainty;
+    \item an error-stratified finding: empirical corruption helps speed-only
+    mistakes but hurts rare compound mistakes, despite no significant aggregate
+    C3 advantage.
+\end{itemize}
+
+\section{Related Work}
+
+\subsection{Vectorized End-to-End Planning}
+
+VAD represents agents and map elements as vectors and uses them as explicit
+planning constraints, avoiding a dense rasterized representation
+\cite{jiang2023vad}. Its released VAD-Tiny variant offers a compact camera-based
+planner and checkpoint, making it suitable for a controlled adapter study. We
+retain the released architecture and preprocessing and modify only the feature
+entering the ego future decoder.
+
+\subsection{Language-Conditioned Driving}
+
+Senna decouples natural-language high-level planning from numerical trajectory
+prediction and reports improved planning after cross-domain pretraining
+\cite{jiang2024senna}. VLM-AD instead uses VLM-generated reasoning and actions as
+training supervision without retaining the VLM at inference
+\cite{xu2025vlmad}. Both show that compact semantic actions can help planning,
+but neither isolates whether the downstream planner should be exposed to the
+VLM's empirical error distribution.
+
+Newer systems optimize cross-system alignment more directly. Senna-2 combines
+pretraining, open-loop consistency alignment, and closed-loop hierarchical
+reinforcement learning~\cite{song2026senna2}. DriveMA uses trajectory-verifiable
+meta-actions and turn-level credit assignment~\cite{zheng2026drivema}. Those
+systems pursue broader architectural and reinforcement-learning solutions. Our
+study is deliberately smaller: we hold the VLM cache and planner fixed and test
+one supervised factor---the shape of training-time action errors.
+
+\section{Method}
+
+\subsection{Meta-Action Interface}
+
+Each action is a pair $a=(s,p)$ consisting of a longitudinal speed class and a
+lateral path class. The adapter uses four speed categories
+(\textsc{keep}, \textsc{accelerate}, \textsc{decelerate}, \textsc{stop}) and
+five path categories (left/right turn, left/right lane change, and straight).
+Separate 32-dimensional embeddings are concatenated and mapped to a residual:
+\begin{equation}
+ r(a)=W_2\,\sigma\!\left(W_1[e_s(s);e_p(p)]+b_1\right)+b_2.
+\end{equation}
+If $z$ is the tensor entering VAD's ego future decoder, the conditioned input is
+$z'=z+r(a)$. The final projection $W_2,b_2$ is initialized to zero, so
+$z'=z$ before optimization. The adapter has 296,224 trainable parameters; all
+VAD-Tiny parameters remain frozen and in evaluation mode.
+
+\begin{figure*}[t]
+    \centering
+    \includegraphics[width=0.97\textwidth]{architecture.pdf}
+    \caption{Controlled Senna-style planning testbed. Senna-VLM produces a
+    speed/path action; only the residual adapter is optimized. Training changes
+    the action exposure distribution, while final C1--C3 evaluation uses the
+    identical real Senna validation cache.}
+    \label{fig:architecture}
+\end{figure*}
+
+\subsection{Controlled Training Conditions}
+
+Table~\ref{tab:conditions} defines the four conditions. C0 is the released
+unconditioned planner. C1--C3 use the same adapter, base checkpoint,
+initialization, data order, optimizer, seed, and training budget. Let
+$q=0.2935768$ be Senna's actual action-change rate measured on the training
+split. C2 replaces the correct joint action with a uniformly selected incorrect
+joint action with probability $q$. C3 samples from the empirical joint
+confusion distribution $P(\hat a\mid a)$ fitted on the training split. Correct
+outcomes remain in the empirical table, so C3 matches both the rate and shape of
+observed errors.
+
+\begin{table}[t]
+\caption{Experimental conditions.}
+\label{tab:conditions}
+\centering
+\footnotesize
+\begin{tabular}{|c|p{0.52\columnwidth}|p{0.23\columnwidth}|}
+\hline
+\textbf{ID} & \textbf{Training-time input} & \textbf{Role} \\
+\hline
+C0 & No action adapter & Released baseline \\
+\hline
+C1 & Ground-truth speed/path action & Clean reference \\
+\hline
+C2 & Uniform wrong action at rate $q$ & Matched-rate control \\
+\hline
+C3 & Training-split Senna joint confusion & Error-aware \\
+\hline
+\end{tabular}
+\end{table}
+
+At inference, C1--C3 receive the same cached real Senna actions. An invalid
+parsed action falls back to the fixed non-expert action
+\textsc{keep}/\textsc{straight}; validation ground truth is never used as a
+fallback. The final complete cache had no parse failure among planning-valid
+samples.
+
+\section{Experimental Protocol}
+
+\subsection{Data and Split Integrity}
+
+We use nuScenes v1.0-trainval, which provides 1,000 multimodal driving scenes
+with six surround cameras, lidar, radar, vehicle state, maps, and 3D annotations
+\cite{caesar2020nuscenes}. Senna inference consumes six camera views per sample.
+The released VAD temporal training annotation contained 28,130 rows, while the
+manifest builder retained 23,930 rows with complete required inputs. We filter
+the VAD annotation to exactly these 23,930 unique cache tokens without changing
+their source order.
+
+We run Senna separately on training and validation data. The C2 rate and C3
+confusion table are fitted only from the 23,930-row training audit. The final
+validation cache contains 6,019 unique tokens. VAD's future-valid flag leaves
+5,119 samples in the denominators for planning metrics. The validation labels
+are used only for reporting error strata and trajectory metrics, not to construct
+the training corruption.
+
+\subsection{Training and Evaluation}
+
+C1--C3 start from the same released VAD-Tiny stage-2 checkpoint. We train only
+the adapter for three epochs with AdamW, learning rate $2\times 10^{-4}$,
+weight decay 0.01, cosine annealing, and seed 249. Each condition runs on one
+NVIDIA A100 GPU. Inline validation is disabled because training configs contain
+train-only action caches; every condition is evaluated afterward using a
+separate real-Senna configuration and its epoch-3 checkpoint.
+
+We report the official VAD open-loop planning metrics at 1, 2, and 3 seconds.
+L2 is the mean Euclidean ego-position error through each horizon. Object
+collision checks whether the predicted ego center intersects predicted object
+occupancy; box collision applies the ego footprint. These metrics are proxies,
+not evidence of closed-loop or real-world safety.
+
+\subsection{Statistical Analysis}
+
+The primary comparison is paired C3 minus C2 mean L2, where each sample's value
+is the mean of its 1, 2, and 3 second L2 metrics. We resample scenes rather than
+individual frames to preserve temporal dependence, using 10,000 bootstrap
+replicates. A 95\% interval below zero favors C3; an interval above zero favors
+C2. We report the overall effect and mutually exclusive groups based on whether
+Senna's speed and path components match ground truth.
+
+\section{Results}
+
+\subsection{Aggregate Planning Metrics}
+
+Table~\ref{tab:aggregate} and Fig.~\ref{fig:overall} report aggregate results.
+The mean of the three horizon-level L2 values is 11.7\% lower for C1 than for
+unconditioned C0, confirming that the action interface is useful in this
+testbed. C2 and C3 are close to C1 and to each other. Their small horizon-level
+rank reversals do not establish an aggregate C3 advantage.
+
+\begin{table*}[t]
+\caption{Open-loop planning results on the same 5,119 future-valid validation
+samples. Lower is better. Bold marks the lowest value in each column; ties are
+bolded together.}
+\label{tab:aggregate}
+\centering
+\footnotesize
+\begin{tabular}{|c|ccc|ccc|ccc|}
+\hline
+ & \multicolumn{3}{c|}{\textbf{L2 error (m)}}
+ & \multicolumn{3}{c|}{\textbf{Object collision}}
+ & \multicolumn{3}{c|}{\textbf{Box collision}} \\
+\textbf{Cond.} & \textbf{1 s} & \textbf{2 s} & \textbf{3 s}
+ & \textbf{1 s} & \textbf{2 s} & \textbf{3 s}
+ & \textbf{1 s} & \textbf{2 s} & \textbf{3 s} \\
+\hline
+C0 & 0.4627 & 0.7634 & 1.1214 & \textbf{0} & \textbf{0.000049} & \textbf{0.000065} & 0.002051 & 0.003467 & 0.005730 \\
+C1 & 0.4146 & \textbf{0.6652} & 0.9929 & \textbf{0} & \textbf{0.000049} & 0.000130 & \textbf{0.001660} & \textbf{0.003223} & 0.005437 \\
+C2 & 0.4175 & 0.6681 & \textbf{0.9820} & \textbf{0} & \textbf{0.000049} & 0.000098 & 0.002051 & 0.003419 & 0.005502 \\
+C3 & \textbf{0.4123} & 0.6675 & 0.9872 & \textbf{0} & \textbf{0.000049} & 0.000098 & 0.001954 & 0.003419 & \textbf{0.005437} \\
+\hline
+\end{tabular}
+\end{table*}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{overall_l2.pdf}
+    \caption{Aggregate open-loop L2. C1--C3 improve substantially over the
+    unconditioned C0 baseline, while their differences are small.}
+    \label{fig:overall}
+\end{figure}
+
+\subsection{Which Senna Errors Matter?}
+
+Among planning-valid samples, Senna is correct on 3,619 (70.7\%) and wrong on
+1,500 (29.3\%). Speed-only mistakes account for 1,166 samples, or 77.7\% of all
+action errors. Path-only errors contribute 261 samples, and only 73 contain both
+an incorrect speed and path. Figure~\ref{fig:groups} shows why a single aggregate
+error rate is incomplete: most of the robustness opportunity is concentrated in
+speed decisions.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{error_distribution.pdf}
+    \caption{Mutually exclusive Senna validation action groups among the 5,119
+    planning-valid samples.}
+    \label{fig:groups}
+\end{figure}
+
+\subsection{Paired C3 Versus C2 Uncertainty}
+
+Figure~\ref{fig:bootstrap} contains the primary inferential result. Overall, C3
+minus C2 is $-0.00022$ m with a 95\% interval of
+$[-0.00234,0.00186]$, so the aggregate result is inconclusive. Under speed-only
+errors, C3 improves mean L2 by 0.00607 m and the interval excludes zero. Under
+compound errors, C3 is worse by 0.01700 m and that interval also excludes zero.
+Correct-action and path-only subsets remain inconclusive.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{bootstrap_forest.pdf}
+    \caption{Paired scene-bootstrap effects for per-sample mean L2. Error bars
+    are 95\% confidence intervals. Negative values favor C3.}
+    \label{fig:bootstrap}
+\end{figure}
+
+The result explains why the aggregate C2--C3 comparison is nearly tied. C3
+learns useful tolerance to the dominant realistic speed mistakes, but this gain
+is diluted by correct-action samples and offset by a regression on rare
+compound mistakes.
+
+\section{Failure Analysis and Negative Results}
+
+Table~\ref{tab:cases} gives two representative paired cases selected from the
+error-stratified evaluation. In the speed-only case, Senna changes
+\textsc{keep} to \textsc{stop}; C3 reduces 3-second L2 by 0.341 m relative to C2.
+In the compound case, Senna changes both \textsc{accelerate} to \textsc{stop}
+and \textsc{right-turn} to \textsc{straight}; C3 worsens 3-second L2 by 0.290 m.
+These examples illustrate targeted adaptation rather than uniform improvement.
+
+\begin{table}[t]
+\caption{Representative real Senna error cases.}
+\label{tab:cases}
+\centering
+\scriptsize
+\setlength{\tabcolsep}{2pt}
+\begin{tabular}{|p{0.17\columnwidth}|p{0.20\columnwidth}|p{0.20\columnwidth}|cc|}
+\hline
+\textbf{Type} & \textbf{Ground truth} & \textbf{Senna} & \textbf{C2 3s} & \textbf{C3 3s} \\
+\hline
+Speed only & Keep, straight & Stop, straight & 1.176 & \textbf{0.835} \\
+\hline
+Both wrong & Accelerate, right & Stop, straight & \textbf{2.302} & 2.593 \\
+\hline
+\end{tabular}
+\end{table}
+
+The negative aggregate result is important. Matching a marginal error rate is
+not enough, but matching the empirical joint distribution is not automatically
+better either. The C3 table is dominated by frequent confusions and provides
+little support for rare joint failures. A future method should explicitly
+balance error types or allocate additional capacity to high-cost compound
+mistakes instead of simply replaying their natural frequency.
+
+\section{Limitations}
+
+\textbf{Open-loop scope.} nuScenes L2 and collision proxies do not measure how
+the vehicle would interact with other agents after executing its plan. No
+closed-loop or real-vehicle safety claim is made.
+
+\textbf{Surrogate planner.} The full Senna-E2E implementation is unavailable;
+our adapter modifies released VAD-Tiny. This preserves a controlled VLM-to-
+planner interface but cannot reproduce all Senna architectural details.
+
+\textbf{Single seed and budget.} C1--C3 use one deterministic seed and three
+epochs. Paired bootstrapping quantifies evaluation uncertainty, not variability
+from retraining.
+
+\textbf{No true-oracle evaluation.} C1 is trained with clean actions but, like
+C2 and C3, evaluated with real Senna predictions. It is a clean-training
+reference rather than a ground-truth-action inference upper bound.
+
+\textbf{Post-hoc error strata.} The speed/path analysis is a paired diagnostic,
+not a separately retrained speed-only versus path-only intervention. The rare
+compound group contains 73 valid samples, so its effect should be replicated.
+
+\section{Conclusion}
+
+We tested whether a downstream planner benefits from training on realistic
+Senna-VLM mistakes rather than equally frequent uniform mistakes. Action
+conditioning substantially improves over unconditioned VAD-Tiny, but C3 does
+not significantly beat C2 overall. Its benefit is concentrated in the dominant
+speed-only failure mode, while compound errors regress. The practical lesson is
+that upstream error rate alone is not a sufficient robustness target. Training
+and evaluation should preserve error identity, frequency, and downstream cost,
+with explicit treatment for rare compound failures.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

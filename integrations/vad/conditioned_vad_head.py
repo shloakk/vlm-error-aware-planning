@@ -93,7 +93,9 @@ class ConditionedVADHead(VADHead):
             return truth
         if self.meta_condition == "real":
             if not row.get("parse_ok"):
-                return truth
+                # Fixed training-split prediction mode. Never use
+                # validation ground truth as an inference fallback.
+                return "KEEP", "STRAIGHT"
             return row["pred_speed"], row["pred_path"]
         rng = self._rng(token)
         if self.meta_condition == "c2":

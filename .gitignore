@@ -20,6 +20,9 @@ credentials*
 /figures/
 /artifacts/*
 !/artifacts/.gitkeep
+!/artifacts/final_results/
+!/artifacts/final_results/README.md
+!/artifacts/final_results/*.csv
 *.pt
 *.pth
 *.bin
@@ -41,3 +44,13 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 .environment-smoke.lock
+
+# LaTeX build intermediates (the final report PDF is tracked)
+docs/final_report/*.aux
+docs/final_report/*.bbl
+docs/final_report/*.blg
+docs/final_report/*.log
+docs/final_report/*.out
+docs/final_report/*.xdv
+docs/final_report/*.fls
+docs/final_report/*.fdb_latexmk

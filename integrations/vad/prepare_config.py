@@ -62,6 +62,26 @@ def set_released_image_normalization(text: str, source: Path) -> str:
     return "".join(lines)
 
 
+def set_total_epochs(text: str, source: Path, epochs: int) -> str:
+    """Replace the single top-level ``total_epochs`` assignment."""
+    tree = ast.parse(text, filename=str(source))
+    matches = []
+    for node in tree.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if any(isinstance(target, ast.Name) and target.id == "total_epochs"
+               for target in node.targets):
+            matches.append(node)
+    if len(matches) != 1:
+        raise SystemExit(
+            f"expected exactly one total_epochs assignment in {source}"
+        )
+    node = matches[0]
+    lines = text.splitlines(keepends=True)
+    lines[node.lineno - 1:node.end_lineno] = [f"total_epochs = {epochs}\n"]
+    return "".join(lines)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--vad-root", type=Path, required=True)
@@ -69,6 +89,8 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--audit", type=Path)
     parser.add_argument("--data-root", type=Path, required=True)
+    parser.add_argument("--train-annotation", type=Path)
+    parser.add_argument("--epochs", type=int, default=3)
     parser.add_argument("--uniform-probability", type=float, default=0.0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--base-config", default="projects/configs/VAD/VAD_tiny_stage_2.py")
@@ -97,11 +119,28 @@ def main() -> int:
     base = (root / args.base_config).resolve()
     text = absolutize_base_paths(base.read_text(), base)
     text = set_released_image_normalization(text, base)
+    text = set_total_epochs(text, base, args.epochs)
     data_root_line = "data_root = 'data/nuscenes/'"
     if text.count(data_root_line) != 1:
         raise SystemExit(f"expected exactly one {data_root_line!r} in {base}")
     data_root = str(args.data_root.resolve()).rstrip("/") + "/"
     text = text.replace(data_root_line, f"data_root = {data_root!r}", 1)
+    if args.train_annotation:
+        train_annotation = args.train_annotation.resolve()
+        if not train_annotation.is_file():
+            raise SystemExit(f"training annotation does not exist: {train_annotation}")
+        train_needle = (
+            "ann_file=data_root + 'vad_nuscenes_infos_temporal_train.pkl',"
+        )
+        if text.count(train_needle) != 1:
+            raise SystemExit(
+                f"expected exactly one {train_needle!r} in {base}"
+            )
+        text = text.replace(
+            train_needle,
+            f"ann_file={str(train_annotation)!r},",
+            1,
+        )
     detector = "type='VAD',"
     if text.count(detector) != 1:
         raise SystemExit(f"expected exactly one {detector!r} in {base}")
@@ -123,7 +162,15 @@ def main() -> int:
     text = text.replace(needle, replacement)
     # The training cache intentionally contains train tokens only. Final
     # comparison uses the separately generated `real` validation config.
-    text += "\n# Adapter runs are evaluated in a separate controlled job.\nevaluation = None\n"
+    text += (
+        "\n# Adapter runs are evaluated in a separate controlled job.\n"
+        "evaluation = None\n"
+        "\n# Keep legacy TensorBoard dependencies out of the controlled run.\n"
+        "log_config = dict(\n"
+        "    interval=10,\n"
+        "    hooks=[dict(type='TextLoggerHook')],\n"
+        ")\n"
+    )
     args.output.write_text(text)
     print(args.output)
     return 0
